@@ -1132,8 +1132,6 @@ function applyPassUI({ celebrate = false } = {}) {
   if (has) {
     $('[data-pass="name"]').textContent  = SB.pass.name;
     $('[data-pass="school"]').textContent = SB.pass.school;
-    const codeView = $('#studentReturnCodeView');
-    if (codeView) codeView.textContent = window.BridgeClient?.getReturnCode(SB.pass) || '—';
   }
 
   /* launch status */
@@ -1163,10 +1161,9 @@ function applyPassUI({ celebrate = false } = {}) {
   }
 }
 
-function initPassForm() {
+function initPassForm(recoveryTicket = '') {
   const form = $('#passForm');
-  const nameI = $('#studentName'), schoolI = $('#schoolName'), returnI = $('#studentReturnCode');
-  const returnRecovery = $('#returnRecovery');
+  const nameI = $('#studentName'), schoolI = $('#schoolName');
   const send = $('button[type="submit"]', form), submitStatus = $('#passSubmitStatus');
   // Warm the public API while the student is typing; no name/school is sent.
   // This can shorten first-time registration after a sleeping Render instance.
@@ -1223,34 +1220,37 @@ function initPassForm() {
       console.warn('Bridge registration unavailable: client_not_loaded');
       return;
     }
+    const similar = !recoveryTicket && window.BridgeClient.suggestIdentity?.({ name, school });
+    // One local confirmation prevents accidental switching on shared devices.
+    // No public directory of pupils is exposed.
+    const acceptSimilarKey = similar && window.confirm(`هل تقصدين حسابك السابق باسم «${similar.name}»؟\nاختاري موافق للمتابعة على نفس الحساب دون تكراره.`) ? similar.key : undefined;
     setSubmitState('pending', 'جارٍ حفظ بطاقة العبور بأمان…');
     try {
       // Reuse a previously confirmed student token for instant return visits.
       // New students still wait for the server's confirmation (never fake success).
-      await window.BridgeClient.setIdentity({ name, school }, { waitForConfirmation: true, returnCode: returnI?.value?.trim() || '' });
+      const identity = await window.BridgeClient.setIdentity({ name, school }, { waitForConfirmation: true, ...(acceptSimilarKey ? { acceptSimilarKey } : {}), ...(recoveryTicket ? { recoveryTicket } : {}) });
+      const confirmedPass = { name: identity?.name || name, school: identity?.school || school };
       // Registers/switches local state only after the backend accepted identity.
       // A different name + school is an independent append-only student slot.
-      const switched = SB.registerStudent({ name, school });
+      const switched = SB.registerStudent(confirmedPass);
       if (switched) SB.renderAll();
-      // Never leave a recovery code visible in the form on a shared device.
-      if (returnI) returnI.value = '';
-      if (returnRecovery) returnRecovery.hidden = true;
+      recoveryTicket = '';
       setSubmitState('success');
       applyPassUI({ celebrate: true });
       // Recovery is best effort; login must stay usable if Render is offline.
-      void SB.restoreRecordedProgress({ name, school });
+      void SB.restoreRecordedProgress(confirmedPass);
     } catch (error) {
       // BridgeClient emits a PII-free endpoint/status/code diagnostic. Keep the
       // student-facing message generic and leave the form available for retry.
       console.warn('Bridge registration was not confirmed:', error?.code || error?.message || 'network_error');
       const existingAccount = error?.code === 'student_name_already_registered' || error?.status === 409;
-      if (existingAccount && returnRecovery) {
-        returnRecovery.hidden = false;
-        if (returnI) returnI.focus();
-      }
-      setSubmitState('error', existingAccount
-        ? 'الاسم مسجل سابقًا. إذا كان حسابكِ، أدخلي رمز العودة من جهازك السابق أو اطلبيه من المعلمة.'
-        : 'تعذّر حفظ بطاقة العبور الآن. تحقّقي من الاتصال ثم حاولي مرة أخرى.');
+      setSubmitState('error', error?.code === 'invalid_recovery_link'
+        ? 'رابط الدخول غير صالح أو لا يطابق بياناتك. تأكدي من الاسم والمدرسة أو اطلبي رابطًا جديدًا من معلمتك.'
+        : error?.code === 'student_name_similar'
+          ? 'قد يكون لديك حساب سابق باسم مشابه. تأكدي من كتابة اسمك المسجل أو تواصلي مع معلمتك. لم يتم إنشاء حساب جديد.'
+        : existingAccount
+          ? 'حسابك محفوظ. تعذّر التعرّف على دخولك تلقائيًا؛ تواصلي مع معلمتك لاستعادة الدخول برابط خاص.'
+          : 'تعذّر حفظ بطاقة العبور الآن. تحقّقي من الاتصال ثم حاولي مرة أخرى.');
       toast('لم يتم تأكيد التسجيل بعد — حاولي مرة أخرى');
     } finally {
       if (!SB.pass || SB.pass.name !== name || SB.pass.school !== school) setSubmitState('idle', submitStatus?.textContent || '');
@@ -1265,8 +1265,6 @@ function initPassForm() {
   $('#editPass').addEventListener('click', () => {
     nameI.value = SB.pass?.name || '';
     schoolI.value = SB.pass?.school || '';
-    if (returnI) returnI.value = '';
-    if (returnRecovery) returnRecovery.hidden = true;
     if (submitStatus) { submitStatus.hidden = true; submitStatus.textContent = ''; }
     $('#passDone').hidden = true;
     $('#passForm').hidden = false;
@@ -1559,6 +1557,22 @@ $('#printCert')?.addEventListener('click', () => {
 const CERT_CORNER = `<svg viewBox="0 0 90 90" fill="none" aria-hidden="true"><path d="M6 84C6 40 40 6 84 6" stroke="currentColor" stroke-width="2.2"/><path d="M18 84C18 52 52 18 84 18" stroke="currentColor" stroke-width="1.1" opacity=".55"/><path d="M30 84C30 60 60 30 84 30" stroke="currentColor" stroke-width=".8" opacity=".35"/><circle cx="84" cy="6" r="2.6" fill="currentColor"/><circle cx="6" cy="84" r="2.6" fill="currentColor"/></svg>`;
 
 SB.load();
+// A private link is delivered in the URL fragment (never in the server query).
+// Clear the fragment immediately; the pupil types only her name and school.
+let gatewayRecoveryTicket = '';
+try {
+  const fragment = window.location.hash || '';
+  if (fragment.startsWith('#gateway-resume=')) {
+    const candidate = decodeURIComponent(fragment.slice('#gateway-resume='.length));
+    if (/^r1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(candidate) && candidate.length <= 1024) {
+      gatewayRecoveryTicket = candidate;
+      SB.savePass(null);
+      SB.currentKey = null;
+      SB.loadStudentState(null);
+    }
+    window.history.replaceState(null, '', window.location.pathname + window.location.search + '#gateway');
+  }
+} catch { /* An ordinary gateway visit remains available. */ }
 /* A historical browser-only pass is not proof that the Teacher Control Center
    has a student record. Do not restore the “registered” UI until this browser
    has a persisted backend token for that student. The typed details are kept
@@ -1579,7 +1593,11 @@ SB.renderAll = function () {
   RENDER.stations(); RENDER.levelsProgress(); refreshProgress(); renderCert(); renderAchJournal();
 };
 SB.renderAll();
-initPassForm();
+initPassForm(gatewayRecoveryTicket);
+if (gatewayRecoveryTicket) {
+  const status = $('#passSubmitStatus');
+  if (status) { status.hidden = false; status.textContent = 'أدخلي اسمك الثلاثي ومدرستك لاستعادة حسابك.'; }
+}
 if (unconfirmedPass) {
   $('#studentName').value = unconfirmedPass.name;
   $('#schoolName').value = unconfirmedPass.school;

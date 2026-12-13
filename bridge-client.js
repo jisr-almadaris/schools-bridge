@@ -36,6 +36,59 @@
     String(name || '').trim().replace(/\s+/g, ' ').toLowerCase(),
     String(school || '').trim().replace(/\s+/g, ' ').toLowerCase(),
   ]);
+  // Match the same normalized Arabic name only when there is one unambiguous
+  // saved browser entry. Do not rewrite storage keys or combine student records.
+  // Conservative Arabic-name similarity. This is a duplicate hint, not proof of identity.
+  function nameWords(value) {
+    return String(value || '').normalize('NFKC').replace(/[\u0610-\u061A\u064B-\u065F\u0670\u0640\u200B-\u200F\uFEFF]/g, '')
+      .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').toLowerCase().trim().split(/\s+/).filter(Boolean);
+  }
+  function oneNameEdit(a, b) {
+    if (a === b || Math.min(a.length, b.length) < 3 || Math.abs(a.length-b.length)>1 || !/^[\u0621-\u064A]+$/.test(a+b)) return false;
+    if (a.length === b.length) {
+      const diff = Array.from(a).map((c,i)=>c===b[i]?-1:i).filter(i=>i>=0);
+      return diff.length===1 || (diff.length===2 && diff[1]===diff[0]+1 && a[diff[0]]===b[diff[1]] && a[diff[1]]===b[diff[0]]);
+    }
+    const [short,long] = a.length<b.length?[a,b]:[b,a];
+    for(let i=0;i<long.length;i++) if(long.slice(0,i)+long.slice(i+1)===short) return true;
+    return false;
+  }
+  function nameMatch(a,b) {
+    const x=nameWords(a), y=nameWords(b);
+    if(x.length<3 || y.length<3) return 0;
+    if(x.join(' ')===y.join(' ')) return 2;
+    if(Math.abs(x.length-y.length)===1) {
+      const [short,long]=x.length<y.length?[x,y]:[y,x];
+      // Preserve first name, father's name and family name. Only an interior
+      // additional grandfather name is permitted, never a different surname.
+      for(let i=2;i<long.length-1;i++) if(long.filter((_,j)=>j!==i).join(' ')===short.join(' ')) return 1;
+    }
+    if(x.length===y.length) {
+      const diff=x.map((w,i)=>w===y[i]?-1:i).filter(i=>i>=0);
+      if(diff.length===1 && oneNameEdit(x[diff[0]],y[diff[0]])) return 1;
+    }
+    return 0;
+  }
+  const hasProof = entry => Boolean(entry?.student_id && (entry.token || entry.returnCode));
+  const sameSchool = (entry, school) => studentKey('',entry.school) === studentKey('',school);
+  const findEntry = (name, school) => {
+    const key = studentKey(name, school);
+    const exact = roster.find(entry => entry.key === key && sameSchool(entry,school) && nameMatch(entry.name,name) === 2);
+    if (hasProof(exact)) return exact;
+    const matches = roster.filter(entry => sameSchool(entry,school) && nameMatch(entry.name,name) === 2);
+    const confirmed = matches.filter(hasProof);
+    if (confirmed.length === 1) return confirmed[0];
+    return exact || (matches.length === 1 ? matches[0] : null);
+  };
+  function suggestIdentity(pass) {
+    if (!pass) return null;
+    saveRoster();
+    const matches = roster.filter(entry => sameSchool(entry,pass.school) && nameMatch(entry.name,pass.name) > 0 && hasProof(entry));
+    // Never suggest a different identity if any exact account exists, or if
+    // several confirmed names match. A suggestion is local to this browser.
+    if (matches.length !== 1 || nameMatch(matches[0].name,pass.name) !== 1) return null;
+    return { name: matches[0].name, school: matches[0].school, key: matches[0].key };
+  }
   const cleanRoster = list => (Array.isArray(list) ? list : []).filter(entry =>
     entry && typeof entry.key === 'string' && typeof entry.name === 'string' &&
     typeof entry.school === 'string' && typeof entry.visitor_id === 'string'
@@ -126,7 +179,8 @@
     if (!waiter) return;
     delete item._waiter;
     if (error) waiter.reject(error);
-    else waiter.resolve({ student_id: item.owner.student_id, visitor_id: item.owner.visitor_id, returnCode: item.owner.returnCode });
+    else waiter.resolve({ student_id: item.owner.student_id, visitor_id: item.owner.visitor_id, returnCode: item.owner.returnCode,
+      name: item.owner.name, school: item.owner.school });
   };
 
   async function call(path, body, token) {
@@ -154,9 +208,9 @@
     } finally { clearTimeout(timeout); }
   }
 
-  async function identify(owner) {
+  async function identify(owner, enteredName) {
     const data = await call('student/identify', {
-      full_name: owner.name,
+      full_name: enteredName || owner.name,
       school: owner.school,
       visitor_id: owner.visitor_id || visitor,
       // Explicit proof: the server never needs to infer a child from a name alone.
@@ -164,6 +218,7 @@
         resume_token: owner.token, resume_student_id: owner.student_id,
       } : {}),
       ...(owner.returnCode ? { student_return_code: owner.returnCode } : {}),
+      ...(owner.recoveryTicket ? { recovery_ticket: owner.recoveryTicket } : {}),
     });
     if (!data.student_id || !data.submission_token) {
       throw Object.assign(new Error('invalid_identity_response'), { code: 'invalid_identity_response' });
@@ -172,11 +227,17 @@
         Number(data.merged_from_student_id) !== Number(owner.student_id)) {
       throw Object.assign(new Error('identity_changed'), { status: 400, code: 'identity_changed' });
     }
+    delete owner.recoveryTicket;
+    // For a fresh local slot, adopt the authenticated server spelling so the
+    // gateway and future lookups use the existing account. Keep known local
+    // progress keys/spelling unchanged to avoid stranding earlier achievements.
+    if (!owner.student_id && typeof data.canonical_name === 'string' && nameMatch(data.canonical_name, owner.name)) owner.name = data.canonical_name;
     owner.student_id = data.student_id;
     owner.token = data.submission_token;
     if (data.student_return_code) owner.returnCode = data.student_return_code;
     const entry = roster.find(candidate => candidate.key === (owner.key || studentKey(owner.name, owner.school)));
     if (entry) {
+      entry.name = owner.name;
       entry.student_id = data.student_id;
       entry.token = data.submission_token;
       entry.returnCode = owner.returnCode;
@@ -209,7 +270,7 @@
         prioritizeResults();
         const item = queue[0], owner = item.owner;
         try {
-          if (!owner.token || item.path === 'student/identify') await identify(owner);
+          if (!owner.token || item.path === 'student/identify') await identify(owner, item.path === 'student/identify' ? item.body.entered_name : undefined);
           if (item.path !== 'student/identify') {
             try { await call(item.path, item.body, owner.token); }
             catch (error) {
@@ -230,7 +291,7 @@
           const rejected = [400, 404, 405, 409, 410, 422, 501].includes(error?.status);
           logFailure(rejected ? 'needs_repair' : 'deferred', item, error);
           if (rejected) {
-            if (item.path === 'student/identify') durableRemove(item);
+            if (item.path === 'student/identify') { delete owner.recoveryTicket; durableRemove(item); }
             settle(item, error);
             queue.shift();
             persist();
@@ -276,7 +337,12 @@
       : undefined;
 
     const key = studentKey(name, school);
-    let entry = roster.find(candidate => candidate.key === key);
+    saveRoster();
+    let entry = findEntry(name, school);
+    const suggested = !options.recoveryTicket && options.acceptSimilarKey ? suggestIdentity(pass) : null;
+    if (suggested && suggested.key === options.acceptSimilarKey && !hasProof(entry)) {
+      entry = roster.find(candidate => candidate.key === suggested.key);
+    }
     if (!entry) {
       const usedVisitors = new Set(roster.map(candidate => candidate.visitor_id));
       entry = {
@@ -285,11 +351,16 @@
         student_id: null, token: null, returnCode: null, lastUsed: null,
       };
       roster.push(entry);
-    } else {
+    } else if (entry.key === key) {
       entry.name = name;
       entry.school = school;
     }
+    // Preserve a confirmed entry's original spelling and local progress key.
     if (options.returnCode) entry.returnCode = String(options.returnCode).replace(/[\s-]/g, '').toUpperCase();
+    // Keep the short-lived private link in memory only, not in persistent queues.
+    if (options.recoveryTicket) Object.defineProperty(entry, 'recoveryTicket', {
+      value:String(options.recoveryTicket), configurable:true, writable:true, enumerable:false
+    });
     entry.lastUsed = new Date().toISOString();
     current = entry;
     saveRoster();
@@ -298,11 +369,12 @@
     // Always confirm with server on explicit gateway submission. A cached
     // local token is not proof that the server still has this account.
     if (!entry.token || options.force === true || options.waitForConfirmation === true) {
-      return enqueue('student/identify', {}, entry, options.waitForConfirmation === true);
+      return enqueue('student/identify', { entered_name: name }, entry, options.waitForConfirmation === true);
     }
     void flush();
     return options.waitForConfirmation
-      ? Promise.resolve({ student_id: entry.student_id, visitor_id: entry.visitor_id, returnCode: entry.returnCode })
+      ? Promise.resolve({ student_id: entry.student_id, visitor_id: entry.visitor_id, returnCode: entry.returnCode,
+          name: entry.name, school: entry.school })
       : undefined;
   }
 
@@ -375,7 +447,7 @@
   }
   // Read-only recovery, scoped to this pupil's token, never by public name.
   async function getProgress(pass) {
-    const entry = pass && roster.find(candidate => candidate.key === studentKey(pass.name, pass.school));
+    const entry = pass && findEntry(pass.name, pass.school);
     if (!entry?.token || !entry?.student_id) return null;
     async function request() {
       const controller = new AbortController();
@@ -403,17 +475,17 @@
     return roster.map(entry => ({ name: entry.name, school: entry.school, lastUsed: entry.lastUsed }));
   }
   function getReturnCode(pass) {
-    const entry = pass && roster.find(candidate => candidate.key === studentKey(pass.name, pass.school));
+    const entry = pass && findEntry(pass.name, pass.school);
     return entry?.returnCode || '';
   }
   function isIdentityConfirmed(pass) {
     if (!pass) return false;
-    const entry = roster.find(candidate => candidate.key === studentKey(pass.name, pass.school));
+    const entry = findEntry(pass.name, pass.school);
     return Boolean(entry?.student_id && entry?.token);
   }
 
   window.BridgeClient = {
-    setIdentity, start, result, learningTrace, certificate, achievement, flush, listStudents, isIdentityConfirmed, getReturnCode, getProgress
+    setIdentity, suggestIdentity, start, result, learningTrace, certificate, achievement, flush, listStudents, isIdentityConfirmed, getReturnCode, getProgress
   };
   window.addEventListener('online', flush);
   window.addEventListener('focus', flush);
