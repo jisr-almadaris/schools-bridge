@@ -1228,7 +1228,7 @@ function initPassForm(recoveryTicket = '') {
     try {
       // Reuse a previously confirmed student token for instant return visits.
       // New students still wait for the server's confirmation (never fake success).
-      const identity = await window.BridgeClient.setIdentity({ name, school }, { waitForConfirmation: true, ...(acceptSimilarKey ? { acceptSimilarKey } : {}), ...(recoveryTicket ? { recoveryTicket } : {}) });
+      const identity = await window.BridgeClient.setIdentity({ name, school }, { waitForConfirmation: true, allowFreshSession: true, ...(acceptSimilarKey ? { acceptSimilarKey } : {}), ...(recoveryTicket ? { recoveryTicket } : {}) });
       const confirmedPass = { name: identity?.name || name, school: identity?.school || school };
       // Registers/switches local state only after the backend accepted identity.
       // A different name + school is an independent append-only student slot.
@@ -1243,14 +1243,7 @@ function initPassForm(recoveryTicket = '') {
       // BridgeClient emits a PII-free endpoint/status/code diagnostic. Keep the
       // student-facing message generic and leave the form available for retry.
       console.warn('Bridge registration was not confirmed:', error?.code || error?.message || 'network_error');
-      const existingAccount = error?.code === 'student_name_already_registered' || error?.status === 409;
-      setSubmitState('error', error?.code === 'invalid_recovery_link'
-        ? 'رابط الدخول غير صالح أو لا يطابق بياناتك. تأكدي من الاسم والمدرسة أو اطلبي رابطًا جديدًا من معلمتك.'
-        : error?.code === 'student_name_similar'
-          ? 'قد يكون لديك حساب سابق باسم مشابه. تأكدي من كتابة اسمك المسجل أو تواصلي مع معلمتك. لم يتم إنشاء حساب جديد.'
-        : existingAccount
-          ? 'حسابك محفوظ. تعذّر التعرّف على دخولك تلقائيًا؛ تواصلي مع معلمتك لاستعادة الدخول برابط خاص.'
-          : 'تعذّر حفظ بطاقة العبور الآن. تحقّقي من الاتصال ثم حاولي مرة أخرى.');
+      setSubmitState('error', 'تعذّر حفظ بطاقة العبور الآن. تحقّقي من الاتصال ثم حاولي مرة أخرى.');
       toast('لم يتم تأكيد التسجيل بعد — حاولي مرة أخرى');
     } finally {
       if (!SB.pass || SB.pass.name !== name || SB.pass.school !== school) setSubmitState('idle', submitStatus?.textContent || '');

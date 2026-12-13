@@ -74,7 +74,10 @@
   const findEntry = (name, school) => {
     const key = studentKey(name, school);
     const exact = roster.find(entry => entry.key === key && sameSchool(entry,school) && nameMatch(entry.name,name) === 2);
-    if (hasProof(exact)) return exact;
+    if (hasProof(exact)) {
+      const newer = roster.filter(entry => sameSchool(entry,school) && nameMatch(entry.name,name) === 2 && hasProof(entry)).sort((a,b)=>String(b.lastUsed||'').localeCompare(String(a.lastUsed||'')))[0];
+      return newer || exact;
+    }
     const matches = roster.filter(entry => sameSchool(entry,school) && nameMatch(entry.name,name) === 2);
     const confirmed = matches.filter(hasProof);
     if (confirmed.length === 1) return confirmed[0];
@@ -208,11 +211,12 @@
     } finally { clearTimeout(timeout); }
   }
 
-  async function identify(owner, enteredName) {
+  async function identify(owner, enteredName, separateSession = false) {
     const data = await call('student/identify', {
       full_name: enteredName || owner.name,
       school: owner.school,
       visitor_id: owner.visitor_id || visitor,
+      ...(separateSession ? { separate_session: true } : {}),
       // Explicit proof: the server never needs to infer a child from a name alone.
       ...(owner.token && owner.student_id ? {
         resume_token: owner.token, resume_student_id: owner.student_id,
@@ -270,7 +274,16 @@
         prioritizeResults();
         const item = queue[0], owner = item.owner;
         try {
-          if (!owner.token || item.path === 'student/identify') await identify(owner, item.path === 'student/identify' ? item.body.entered_name : undefined);
+          if (!owner.token || item.path === 'student/identify') {
+            try { await identify(owner, item.path === 'student/identify' ? item.body.entered_name : undefined, item.body.separate_session === true); }
+            catch (error) {
+              if (item.path !== 'student/identify' || !item.body.allow_fresh_session || error.code !== 'fresh_session_required') throw error;
+              // Keep old roster key and all pending learning writes intact.
+              const entry = {key: studentKey(owner.name,owner.school)+':session:'+uid(), name:owner.name,school:owner.school,visitor_id:'v-'+uid(),student_id:null,token:null,returnCode:null,lastUsed:new Date().toISOString()};
+              await identify(entry,item.body.entered_name,true);
+              roster.push(entry); item.owner=entry; current=entry; saveRoster();
+            }
+          }
           if (item.path !== 'student/identify') {
             try { await call(item.path, item.body, owner.token); }
             catch (error) {
@@ -369,7 +382,7 @@
     // Always confirm with server on explicit gateway submission. A cached
     // local token is not proof that the server still has this account.
     if (!entry.token || options.force === true || options.waitForConfirmation === true) {
-      return enqueue('student/identify', { entered_name: name }, entry, options.waitForConfirmation === true);
+      return enqueue('student/identify', { entered_name: name, allow_fresh_session: options.allowFreshSession === true }, entry, options.waitForConfirmation === true);
     }
     void flush();
     return options.waitForConfirmation
